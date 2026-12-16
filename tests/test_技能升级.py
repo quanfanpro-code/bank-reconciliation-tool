@@ -36,6 +36,86 @@ def test_搜索提前结束不可误写为银行无对应(tmp_path):
     w.close()
 
 
+def test_主动续算单笔重大只问一次(tmp_path):
+    m = 组合(1)
+    m.run()
+    Reporter(m)._generate_report(str(tmp_path / "受限.xlsx"))
+    hints = m.audit_result[-1]
+    lines = hints.续算明细()
+    assert len(lines) == 1
+    row = lines[0]
+    assert (row["来源"], row["方向"], row["重大原行数"], row["重大金额"]) == ("账上", "支出", 1, "439000.00")
+    from 核对提示 import 续算建议
+    result = 续算建议([{"续算明细": lines}, {"续算明细": lines}], m.config)
+    assert result["重大原行数"] == 2
+    assert result["选项"] == ["只深入查重大交易", "深入查全部剩余交易", "直接交付当前报告"]
+    assert result["重大起点"] == "25000.0001"
+    assert not 续算建议([], m.config)
+
+
+def test_主动续算金额边界与分开累计():
+    from 核对提示 import 核对提示, 续算建议
+    from dataclasses import replace
+    m = 组合()
+    m.bank = frame(("2026-01-01", 25000, "转账", {}), ("2026-01-01", -24000, "转账", {}),
+                   ("2026-01-02", 18000, "转账", {}), ("2026-02-04", 17000, "转账", {}))
+    m.bank["currency"] = ["CNY", "CNY", "USD", "CNY"]
+    keys = {("bank", i) for i in range(4)}
+    m._combination_source_sets = {"global_timeout_unprocessed": keys}
+    h = 核对提示(m)
+    h.unfinished = keys
+    def ask():
+        return 续算建议([{"续算明细": h.续算明细()}], m.config)
+    assert not ask()
+    m.bank.at[2, "currency"] = "CNY"
+    result = ask()
+    assert result["重大原行数"] == 0 and result["选项"] == ["深入查全部剩余交易", "直接交付当前报告"]
+    assert "43000.00" in str(h.续算明细())
+    m.config = replace(m.config, search_mode="深入")
+    assert not ask()
+    m.config = replace(m.config, search_mode="自动")
+    h.limits = {"worker_failure": keys}
+    assert not ask()
+    h.limits = {"depth_limited": keys}
+    from types import SimpleNamespace
+    m.rounds = SimpleNamespace(deep=keys)
+    assert not ask()
+
+
+def test_深入后仍受限应提示回查原件(tmp_path):
+    m = 组合(1, search_mode="深入")
+    m.run()
+    p = tmp_path / "深入.xlsx"
+    Reporter(m)._generate_report(str(p))
+    w = load_workbook(p, read_only=True)
+    note = dict(w["核对总览"].values)["搜索说明"]
+    assert "可继续深入" not in note and "原件" in note
+    assert "可继续深入" not in str(list(w["交易明细"].values))
+    assert m.audit_result[-1].续算明细() == []
+    w.close()
+
+
+def test_出表后按建议续算且不再追问(tmp_path):
+    from dataclasses import replace
+    from decimal import Decimal
+    b, j = 输入(tmp_path, "000001", 数据=([(19,-105000),(20,-107000),(21,-149000),(22,-185000),(23,-131000)],[(22,-439000)]))
+    cfg = MatcherConfig(tolerance_days=4, dfs_date_window=4, performance_materiality=25000,
+                        clearly_trivial_threshold=2500, combination_global_time_limit_seconds=0)
+    first = skill.entry.run_accounts(b, j, tmp_path / "报告", cfg, tmp_path / "首轮", matcher_factory=skill.SkillMatcher)
+    assert not first["待处理"], first
+    old = Path(first["完成"][0]["报告"])
+    content = old.read_bytes()
+    advice = first["续算建议"]
+    assert advice and advice["重大原行数"] > 0, first
+    deep = replace(cfg, search_mode="深入", focus_amount=Decimal(advice["重大起点"]),
+                   combination_global_time_limit_seconds=1800)
+    again = skill.entry.run_accounts(b, j, tmp_path / "报告", deep, tmp_path / "续算",
+        matcher_factory=skill.SkillMatcher, resume=tmp_path / "首轮")
+    assert not again["待处理"] and again["续算建议"] is None
+    assert again["完成"][0]["前后比较"]["新增确认组"]
+    assert content == old.read_bytes()
+
+
 def test_同一批数据正常搜索要给出依据(tmp_path):
     m = 组合()
     m.run()
@@ -92,14 +172,14 @@ def test_续算校验原件参数及完整报告(tmp_path):
     assert run("恢复", broken.parent)["报告"] != next_run["报告"]
 
 
-def 输入(folder, account):
+def 输入(folder, account, 数据=None):
     paths = []
     for side in ["流水", "账簿"]:
         path = folder / side / f"示例公司-示例银行-{account}.csv"
         path.parent.mkdir(exist_ok=True)
         path.write_text("日期,摘要,交易金额,本方账号,币种\n" +
                         "".join(f"2026-12-{day},货款,{amount},{account},CNY\n"
-                                for day, amount in [(24, 800), (26, 200), (27, -300)]), encoding="utf-8-sig")
+                                for day, amount in (数据[len(paths)] if 数据 else [(24, 800), (26, 200), (27, -300)])), encoding="utf-8-sig")
         paths.append(path)
     return paths
 
@@ -125,6 +205,7 @@ def test_批量四表缺户不补零筛选保留全组和分母(tmp_path):
     result = skill.entry.run_accounts(b.parent, j.parent, tmp_path / "报告", MatcherConfig(closing_day=25),
                                       session, matcher_factory=skill.SkillMatcher)
     assert len(result["完成"]) == 3, result
+    assert result["续算建议"] is None
     w = load_workbook(result["汇总"], read_only=False)
     assert w.sheetnames == ["账户核对总览", "资料缺失情况", "重点差异事项", "核对执行情况"]
     assert w.worksheets[0]["A2"].hyperlink

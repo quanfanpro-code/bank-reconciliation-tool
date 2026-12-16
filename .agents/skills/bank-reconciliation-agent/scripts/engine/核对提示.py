@@ -1,6 +1,9 @@
 ﻿"""把可核实的关系和搜索限制分别带到报告。"""
-from collections import Counter
+from collections import Counter, defaultdict
+from decimal import Decimal
+
 import pandas as pd
+from precision_engine import PrecisionEngine
 
 限制 = {
     "node_budget_exhausted": "达到组合搜索次数上限",
@@ -15,6 +18,24 @@ import pandas as pd
 def 所属期间(day, closing, december):
     month = pd.Timestamp(day).to_period("M")
     return str(month + int(bool(closing and day.day > closing and not (day.month == 12 and december))))
+
+
+def 续算建议(results, config):
+    """全批只问一次。只合并行数，金额留在各户同侧同方向同币种的月份内。"""
+    if config.search_mode == "深入":
+        return None
+    rows = [r for account in results for r in account.get("续算明细", ())]
+    major = sum(r["重大原行数"] for r in rows)
+    if not major and not any(r["累计超过"] for r in rows):
+        return None
+    choices = ["深入查全部剩余交易", "直接交付当前报告"]
+    result = {"选项": choices, "重大原行数": major, "可再查原行数": sum(r["原行数"] for r in rows)}
+    if major:
+        choices.insert(0, "只深入查重大交易")
+        # --focus-amount 包含下限，重大交易必须严格超过实际执行重要性水平。
+        threshold = PrecisionEngine.to_integer_li(config.performance_materiality)
+        result["重大起点"] = str(Decimal(threshold + 1) / PrecisionEngine.SCALE)
+    return result
 
 
 class 核对提示:
@@ -76,7 +97,7 @@ class 核对提示:
         elif limited:
             status = "搜索未完成"
             basis = "；".join(reason for k, reason in 限制.items() if limited.intersection(self.limits.get(k, ())))
-            text = f"组合搜索未完成，{basis or '搜索受限'}，暂未确认对应关系。可继续深入核对"
+            text = f"组合搜索未完成，{basis or '搜索受限'}，暂未确认对应关系。请结合原件复核"
         else:
             status = "未找到对应"
         if limited and status not in {"已核对", "整组核对一致", "已冲销", "资料不完整", "核对范围不一致"}:
@@ -86,7 +107,46 @@ class 核对提示:
         self.counts[status] += 1
         return status, basis or text, text
 
+    def 续算明细(self):
+        cfg = self.matcher.config
+        if cfg.search_mode == "深入":
+            return []
+        threshold = PrecisionEngine.to_integer_li(cfg.performance_materiality)
+        deep = getattr(getattr(self.matcher, "rounds", None), "deep", ())
+        groups = defaultdict(list)
+        for side, index in sorted(self.unfinished):
+            key = (side, index)
+            reasons = [k for k in 限制 if key in self.limits.get(k, ())]
+            # 已在深入轮触及固定上限时，重复同样的窗口无益。
+            if "worker_failure" in reasons or not reasons:
+                continue
+            if key in deep and all(k in {"depth_limited", "truncated"} for k in reasons):
+                continue
+            record = getattr(self.matcher, side).loc[index]
+            value = int(record["amount_decimal"])
+            unit = record.get("currency")
+            unit = str(unit).strip() if pd.notna(unit) else ""
+            group = ("银行" if side == "bank" else "账上", "收入" if value > 0 else "支出",
+                     unit or "未标明", pd.Timestamp(record["date"]).strftime("%Y-%m"))
+            groups[group].append((abs(value), reasons))
+        summary = []
+        for (source, direction, unit, month), records in sorted(groups.items()):
+            major = [v for v, _ in records if v > threshold]
+            total = sum(v for v, _ in records)
+            reasons = {kind for _, kinds in records for kind in kinds}
+            summary.append({"来源": source, "方向": direction, "币种": unit, "月份": month,
+                            "原行数": len(records), "金额": str(PrecisionEngine.from_integer_li(total)),
+                            "重大原行数": len(major), "重大金额": str(PrecisionEngine.from_integer_li(sum(major))),
+                            "累计超过": total > threshold,
+                            "原因": [label for k, label in 限制.items() if k in reasons]})
+        return summary
+
     def 总览(self):
+        note = "没有因组合搜索受限而待续算的未确认记录"
+        if self.unfinished:
+            note = "搜索受限，不能据此认定漏记。请按明细中的原因回查原件"
+            if self.matcher.config.search_mode == "深入":
+                note = "深入查找后仍有受限记录。请回查原件，结合凭证或回单核实"
         return [
             ("核对方式", getattr(self.matcher.config, "search_mode", "自动")),
             ("逐笔及合并确认组数", self.counts["已核对"]),
@@ -95,5 +155,5 @@ class 核对提示:
             ("对应待核实组数", self.counts["对应待核实"]),
             ("日期容差", f"{self.matcher.config.tolerance_days} 天"),
             ("搜索未完成原行数", len(self.unfinished)),
-            ("搜索说明", "受限记录可继续深入核对，未将其认定为漏记" if self.unfinished else "没有因组合搜索受限而待续算的未确认记录"),
+            ("搜索说明", note),
         ]

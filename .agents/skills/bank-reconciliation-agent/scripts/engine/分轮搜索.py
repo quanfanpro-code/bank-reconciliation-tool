@@ -20,6 +20,7 @@ class 分轮搜索:
         self.tasks = {}
         self.outcomes = {}
         self.initial_truncation = set()
+        self.deep = set()
         self.cache = getattr(matcher, "search_cache", None)
         self.keys = {}
         self.limit = 30 if self.mode == "快速" or free < 1.5 else 34
@@ -100,6 +101,7 @@ class 分轮搜索:
                                if cfg.combination_node_limit_per_source >= 100000 else cfg.combination_node_limit_per_source)
                 pending.setdefault(key[0], []).append((args[:4] + (deep,), key))
                 self.stats["深入"] += 1
+                self.deep.add(key)
                 for name, keys in sets.items():
                     if name != "generic":
                         keys.discard(key)

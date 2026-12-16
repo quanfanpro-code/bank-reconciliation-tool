@@ -162,4 +162,5 @@ class 账户记录:
         changes = 对比(self.old, data)
         data["前后比较"] = changes
         落盘(self.target, data)
-        return {"前后比较": changes, "搜索未完成": data["受限"], "计算": data["计算"]}
+        return {"前后比较": changes, "搜索未完成": data["受限"], "计算": data["计算"],
+                "续算明细": hints.续算明细()}

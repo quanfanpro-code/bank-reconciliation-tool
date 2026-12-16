@@ -272,6 +272,9 @@ def run_accounts(bank, journal, output, config, session, *, log=print,
             if reviewer is not None:
                 totals.update(reviewer.review_counts)
     result = {"完成": results, "待处理": problems, "Agent复核": dict(totals)}
+    if build:
+        from 核对提示 import 续算建议
+        result["续算建议"] = 续算建议(results, config)
     if build and bank.is_dir():
         from 批次底稿 import 汇总
         result["汇总"] = str(汇总(session, output, problems))
