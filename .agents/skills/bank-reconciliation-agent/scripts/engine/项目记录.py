@@ -115,8 +115,8 @@ class LocalProjectStore:
             "created_at": created_at.isoformat(timespec="seconds"),
             "version": version,
             "files": {
-                "bank": _file_record(bank_path),
-                "journal": _file_record(journal_path),
+                "bank": _file_record(bank_path) if bank_path else None,
+                "journal": _file_record(journal_path) if journal_path else None,
                 "report": _file_record(report_path),
             },
             "mappings": {"bank": _jsonable(bank_mapping), "journal": _jsonable(journal_mapping)},

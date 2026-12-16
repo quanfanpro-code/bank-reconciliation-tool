@@ -590,7 +590,7 @@ def _process_single_source_with_diagnostics(args: Tuple) -> _CombinationTaskResu
     target_val = int(target_val)
     max_depth = config.max_dfs_depth
     allow_mixed_sign = config.allow_mixed_sign
-    max_candidates = min(config.max_candidates, 30)
+    max_candidates = min(config.max_candidates, 34 if config.expand_depth else 30)
     date_window = config.dfs_date_window
     budget = _CombinationSearchBudget(
         node_limit=config.combination_node_limit_per_source,
@@ -723,7 +723,7 @@ def _process_single_source_with_diagnostics(args: Tuple) -> _CombinationTaskResu
 
         max_abs_cand = max(abs(amount) for amount in window_amounts)
         curr_max_depth = max_depth
-        if max_abs_cand > 0:
+        if max_abs_cand > 0 and not config.expand_depth:
             curr_max_depth = min(
                 max_depth,
                 2 + int(abs(target_val) / max_abs_cand),
@@ -4044,8 +4044,13 @@ class Matcher:
             },
             "budget_exhausted_source_rows": 0,
         }
+        if getattr(self, "skill_automatic", False):
+            from 分轮搜索 import 分轮搜索
+            self.rounds = 分轮搜索(self)
         self._dfs_one_to_many('bank', 'journal')
         self._dfs_one_to_many('journal', 'bank')
+        if hasattr(self, "rounds"):
+            self.rounds.run()
         self._sync_combination_search_counts()
         self._commit_if_standalone()
 
@@ -4487,7 +4492,16 @@ class Matcher:
 
         if not tasks: return
 
+        if hasattr(self, "rounds"):
+            self.rounds.collect(source_type, tasks)
+            return
+        self._run_tasks(source_type, tasks)
+
+    def _run_tasks(self, source_type, tasks):
+        source_indices = [key[1] for _, key in tasks]
         num_workers = min(os.cpu_count() or 4, len(tasks))
+        if hasattr(self, "rounds"):
+            num_workers = min(num_workers, self.rounds.workers)
         parallel_threshold = max(
             self.PARALLEL_MIN_TASKS,
             num_workers * self.PARALLEL_TASKS_PER_WORKER,
@@ -4541,6 +4555,8 @@ class Matcher:
             if source_key in completed_sources:
                 return
             completed_sources.add(source_key)
+            if hasattr(self, "rounds"):
+                self.rounds.record(source_key, outcome)
             self._record_combination_outcome(source_type, outcome)
             if outcome.legacy_result:
                 results.append(outcome.legacy_result)
@@ -4571,7 +4587,7 @@ class Matcher:
                     max(0.0, float(self.config.combination_task_timeout_seconds)),
                     remaining_global,
                 )
-                task = (*task_by_source[source_key], task_timeout)
+                task = (*task_by_source[source_key], min(task_timeout, task_by_source[source_key][4].combination_task_timeout_seconds))
                 try:
                     outcome = _process_single_source_with_diagnostics(task)
                     accept_outcome(source_key, outcome)
@@ -4587,6 +4603,12 @@ class Matcher:
                 finally:
                     report_task_progress(source_key)
 
+        if hasattr(self, "rounds"):
+            for args, key in tasks:
+                saved = self.rounds.lookup(key, args)
+                if saved is not None:
+                    accept_outcome(key, saved)
+                    report_task_progress(key)
         if use_parallel:
             self._log(f"智能组合匹配({source_type}): {len(tasks)} 个任务，使用 {num_workers} 个进程...")
             executor: Optional[ProcessPoolExecutor] = None
@@ -4604,9 +4626,9 @@ class Matcher:
                 futures = {
                     executor.submit(
                         _process_single_source_with_diagnostics,
-                        (*task, submitted_timeout),
+                        (*task, min(submitted_timeout, task[4].combination_task_timeout_seconds)),
                     ): source_key
-                    for task, source_key in tasks
+                    for task, source_key in tasks if source_key not in completed_sources
                 }
                 for future in as_completed(futures, timeout=remaining_global):
                     if self.stopping:

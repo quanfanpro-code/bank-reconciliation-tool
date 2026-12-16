@@ -234,8 +234,17 @@ class MatcherConfig:
     clearly_trivial_threshold: Decimal = Decimal("5000.00")
     auto_confirm_score: int = 70
     batch_min_count: int = 10
+    search_mode: str = "自动"
+    focus_amount: Decimal = Decimal("0")
+    closing_day: int = 0
+    keep_december: bool = True
+    expand_depth: bool = False
 
     def __post_init__(self):
+        if self.search_mode not in {"自动", "快速", "深入"} or not 0 <= self.closing_day <= 31:
+            raise ValueError("核对方式或结账日无效")
+        if not Decimal(str(self.focus_amount)).is_finite() or self.focus_amount < 0:
+            raise ValueError("优先金额应为非负数")
         for label, value in (("实际执行重要性水平", self.performance_materiality),
                              ("明显微小错报临界值", self.clearly_trivial_threshold)):
             amount = Decimal(str(value))

@@ -35,7 +35,7 @@ def pair_inputs(bank, journal, *, inspect_files=True):
         for path in sorted(directory.iterdir()):
             if not path.is_file() or path.suffix.lower() not in {".xlsx", ".csv"}:
                 continue
-            if path.name.startswith(("~$", ".")) or any(word in path.stem for word in ("核对报告", "导入模板", "输入问题")):
+            if path.name.startswith(("~$", ".")) or any(word in path.stem for word in ("核对报告", "导入模板", "输入问题", "银行流水核对汇总表", "专项核对清单")):
                 continue
             if inspect_files:
                 from 原表读取 import file_identity
@@ -43,12 +43,25 @@ def pair_inputs(bank, journal, *, inspect_files=True):
             else:
                 identity = statement_filename_identity(path)
             if identity is None:
-                problems.append({"原因": f"{label}没有可核实的本方账号", "文件": str(path)})
+                problems.append({"原因": f"{label}未提供唯一的本方账号、主体或开户行，请查明是否混户", "文件": str(path)})
             else:
                 files[label][identity].append(path)
 
     if inspect_files:
+        # 完整账号相同且抬头不冲突时统一分组，避免缺少抬头的续表被另算一户。
+        labels = defaultdict(set)
+        for mapping in files.values():
+            for company, branch, account in mapping:
+                labels[account].add((company, branch))
         for by_identity in files.values():
+            for key in tuple(by_identity):
+                names = labels[key[2]]
+                companies = {a for a, _ in names if a}
+                banks = {b for _, b in names if b}
+                if len(companies) <= 1 and len(banks) <= 1:
+                    full = next(iter(companies), ""), next(iter(banks), ""), key[2]
+                    if key != full:
+                        by_identity[full].extend(by_identity.pop(key))
             for identity, entries in by_identity.items():
                 if len(entries) < 2:
                     continue
@@ -183,11 +196,15 @@ class AgentReview:
 
 
 def run_accounts(bank, journal, output, config, session, *, log=print,
-                 bank_columns=None, journal_columns=None, matcher_factory=None, coverage_evidence=None):
+                 bank_columns=None, journal_columns=None, matcher_factory=None, coverage_evidence=None, resume=None):
     from application import run_reconciliation
     from llm_assistant import LLMConfig
     from 项目记录 import LocalProjectStore
 
+    from 核对历史 import 账户记录, 版本
+    if resume is not None and (not resume.is_dir() or session.resolve() == resume.resolve()):
+        raise ValueError("续算需指定已存在的上次任务目录，新任务必须另存")
+    build = 版本() if matcher_factory else None
     pairs, problems = pair_inputs(bank, journal, inspect_files=matcher_factory is not None)
     if matcher_factory is not None:
         partial = [problem for problem in problems if problem["原因"] in {"缺少日记账", "缺少银行流水"}]
@@ -197,7 +214,7 @@ def run_accounts(bank, journal, output, config, session, *, log=print,
         problems = [problem for problem in problems if problem not in partial]
     if not pairs and not problems:
         problems.append({"原因": "没有发现可核对的账户或支持的输入文件"})
-    if not pairs:
+    if not pairs and not (build and bank.is_dir() and any("账号" in p or "文件" in p for p in problems)):
         return {"完成": [], "待处理": problems, "Agent复核": dict(_review_counts())}
     if (bank_columns or journal_columns) and not (bank.is_file() and journal.is_file()):
         raise ValueError("指定字段时请提供需要补跑的两份文件")
@@ -210,11 +227,26 @@ def run_accounts(bank, journal, output, config, session, *, log=print,
         reviewer = None
         try:
             target = output / f"{(bank_file or journal_file).stem}_核对报告_{suffix}_{number:03d}.xlsx"
+            sources = (bank_file, journal_file)
+            evidence = {
+                side: (coverage_evidence or {}).get(side, {}).get(source.name, {})
+                for side, source in (("bank", bank_file), ("journal", journal_file)) if source
+            } if coverage_evidence else None
+            history = 账户记录(session, resume, sources, config, [bank_columns, journal_columns, evidence], build) if build else None
+            reused = history.reuse() if history else None
+            if reused:
+                results.append({"银行流水": str(bank_file or ""), "日记账": str(journal_file or ""),
+                                "报告": str(reused), "复用": True, "Agent复核": dict(_review_counts())})
+                continue
             reviewer = AgentReview(session / "复核", sources=tuple(str(path) for path in (bank_file, journal_file) if path),
                                    retry=matcher_factory is not None)
 
+            current = []
             def set_reviewer(matcher):
                 matcher.llm_assistant = reviewer
+                if history:
+                    current.append(matcher)
+                    matcher.search_cache = history.cache
 
             report = run_reconciliation(
                 str(bank_file or ""), str(journal_file or ""),
@@ -224,13 +256,11 @@ def run_accounts(bank, journal, output, config, session, *, log=print,
                 output_path=target, project_store=store, matcher_ready=set_reviewer,
                 matcher_factory=matcher_factory,
                 input_review=reviewer.exchange if matcher_factory is not None else None,
-                coverage_evidence={
-                    side: (coverage_evidence or {}).get(side, {}).get(source.name, {})
-                    for side, source in (("bank", bank_file), ("journal", journal_file)) if source
-                } if coverage_evidence else None,
+                coverage_evidence=evidence,
             )
             results.append({"银行流水": str(bank_file or ""), "日记账": str(journal_file or ""), "报告": str(report),
-                            "Agent复核": dict(reviewer.review_counts)})
+                            "Agent复核": dict(reviewer.review_counts),
+                            **(history.finish(report, current[0], reviewer.review_counts) if history else {})})
         except ColumnRecognitionError as exc:
             problems.append({
                 "银行流水": str(bank_file), "日记账": str(journal_file),
@@ -241,7 +271,11 @@ def run_accounts(bank, journal, output, config, session, *, log=print,
         finally:
             if reviewer is not None:
                 totals.update(reviewer.review_counts)
-    return {"完成": results, "待处理": problems, "Agent复核": dict(totals)}
+    result = {"完成": results, "待处理": problems, "Agent复核": dict(totals)}
+    if build and bank.is_dir():
+        from 批次底稿 import 汇总
+        result["汇总"] = str(汇总(session, output, problems))
+    return result
 
 
 def _column_overrides(parser, entries):
@@ -267,7 +301,17 @@ def main(*, matcher_factory=None):
     parser.add_argument("--tolerance-days", required=True, type=int, help="用户确认的日期容差天数，不改时为 31")
     parser.add_argument("--bank-column", action="append", default=[], metavar="字段=原列名")
     parser.add_argument("--journal-column", action="append", default=[], metavar="字段=原列名")
+    parser.add_argument("--resume", type=Path, help="上次任务目录")
+    parser.add_argument("--mode", choices=["自动", "快速", "深入"], default="自动")
+    parser.add_argument("--focus-amount", type=Decimal, default=Decimal(0))
+    parser.add_argument("--closing-day", type=int, choices=range(1, 32))
+    parser.add_argument("--roll-december", action="store_true")
+    parser.add_argument("--minutes", type=int)
     args = parser.parse_args()
+    if args.minutes is not None and args.minutes < 1:
+        parser.error("组合搜索时间必须为正整数分钟")
+    if args.roll_december and not args.closing_day:
+        parser.error("请同时指定结账日")
     if args.tolerance_days is not None and args.tolerance_days < 0:
         parser.error("日期容差必须为非负整数")
     bank_columns = _column_overrides(parser, args.bank_column)
@@ -277,6 +321,9 @@ def main(*, matcher_factory=None):
         "performance_materiality": args.materiality,
         "tolerance_days": args.tolerance_days,
         "dfs_date_window": args.tolerance_days,
+        "closing_day": args.closing_day or 0, "keep_december": not args.roll_december,
+        "search_mode": args.mode, "focus_amount": args.focus_amount,
+        "combination_global_time_limit_seconds": 60 * (args.minutes or {"快速": 1, "自动": 5, "深入": 30}[args.mode]),
     }
     config = replace(MatcherConfig(), **{
         key: value for key, value in settings.items()
@@ -296,7 +343,7 @@ def main(*, matcher_factory=None):
     result = run_accounts(args.bank.resolve(), args.journal.resolve(), args.output.resolve(), config, session,
                           log=lambda message: print(message, flush=True),
                           bank_columns=bank_columns, journal_columns=journal_columns, matcher_factory=matcher_factory,
-                          coverage_evidence=coverage_evidence)
+                          coverage_evidence=coverage_evidence, resume=args.resume)
     print("核对结果 " + json.dumps(result, ensure_ascii=False), flush=True)
     return 1 if result["待处理"] else 0
 

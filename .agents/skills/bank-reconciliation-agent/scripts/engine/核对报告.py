@@ -10,6 +10,7 @@ from 排版共享 import 字母
 from 排版计划 import 格样式, 应用底层主题, 新建簿计划
 from 报告写入 import 渲染簿计划
 from 复核事项 import build_review_items
+from 核对提示 import 核对提示, 所属期间
 from 核对期间 import apply_coverage
 from utils import parse_date
 
@@ -111,6 +112,7 @@ def write_reconciliation_report(reporter, output_path, config, bank_path, journa
     items = sorted(build_review_items(reporter.matcher), key=lambda item: (item["首次日期"], item["事项编号"]))
     automatic = getattr(reporter.matcher, "skill_automatic", False)
     report_tab, detail_tab = ("差异说明", "差异明细") if automatic else ("待核对", "待核对明细")
+    hints = 核对提示(reporter.matcher) if automatic else None
     chosen = {candidate.final_match_id for candidate in reporter.matcher.selected_candidates
               if candidate.metrics.total_diff_li == 0 and not candidate.evidence.get("selection_ineligible")}
     duplicates = defaultdict(list)
@@ -224,6 +226,12 @@ def write_reconciliation_report(reporter, output_path, config, bank_path, journa
                 explanation += "。入选原因：" + item["入选原因"]
         if item["事项编号"] in agent_notes:
             explanation += "。Agent 判断依据：" + agent_notes[item["事项编号"]]
+        if automatic:
+            status, basis, explanation = hints.说明(item, explanation, scope_conflicts)
+            if status in {"存在多种可能", "对应待核实"} and max(
+                item["银行收入"], item["银行支出"], item["日记账收入"], item["日记账支出"]
+            ) > config.performance_materiality:
+                action = "对应待核实"
         first_detail_row = len(details) + 2
         for side, entries in (("银行", bank), ("账上", journal)):
             origin = origins.get(side) or (Path(paths[side]).name if paths[side] else side)
@@ -233,9 +241,14 @@ def write_reconciliation_report(reporter, output_path, config, bank_path, journa
                 result = "。".join((explanation, *clues))
                 page = row.get("original_sheet")
                 location = f"{Path(paths[side]).name} · {page}" if paths[side] and page else origin
+                extra = ()
+                if automatic:
+                    closing = getattr(config, "closing_day", 0)
+                    period = 所属期间(row["date"], closing, getattr(config, "keep_december", True))
+                    extra = (status, basis, _text(row.get("currency")), period)
                 details.append((label, side, row["date"], row.get("income", max(row["amount"], 0)), row.get("expense", max(-row["amount"], 0)),
                                 row.get("balance"), party, row.get("summary", ""), note, _text(row.get("voucher_no")),
-                                result, f"{location} · 第{row.get('original_file_row', row.get('original_idx', ''))}行"))
+                                result, f"{location} · 第{row.get('original_file_row', row.get('original_idx', ''))}行", *extra))
         if action:
             first_review_row = len(review_details) + 2
             count = len(bank) + len(journal)
@@ -244,7 +257,7 @@ def write_reconciliation_report(reporter, output_path, config, bank_path, journa
             review_groups.append((action, first_detail_row, first_review_row, count))
             review_details.extend(details[first_detail_row - 2:])
             if automatic and (difference := _difference_text(income, expense)):
-                sources = "、".join(row[-1] for row in details[first_detail_row - 2:])
+                sources = "、".join(row[11] for row in details[first_detail_row - 2:])
                 text = f"{difference}。原行 {sources}"
                 if len(dates) == 1:
                     daily_notes[dates[0]].append(text)
@@ -322,6 +335,13 @@ def write_reconciliation_report(reporter, output_path, config, bank_path, journa
             columns={"处理方式": "结果类型", "要查什么": "核对结果"})
     detail_columns = ["编号", "来源", "日期", "收入金额", "支出金额", "余额", "对方", "摘要",
                       "银行备注", "凭证号", "核对结果", "原表位置"]
+    if automatic:
+        for check in getattr(reporter.precheck_report, "items", ()):
+            if check.name in {"核对账户", "核对币种", "金额口径"} and check.status in {"疑点", "无法计算"}:
+                overview.append(("范围提示·" + check.name, check.explanation or check.comparison))
+        overview.extend(hints.总览())
+        detail_columns += ["核对状态", "匹配依据", "币种", "所属会计期间"]
+        reporter.matcher.audit_result = (overview, detail_columns, details, pending, hints)
     tables = {
         "核对总览": pd.DataFrame(overview, columns=["项目", "结果"]),
         "月度核对": _periods(monthly, "月份", "月末余额", monthly_notes),
@@ -336,6 +356,17 @@ def write_reconciliation_report(reporter, output_path, config, bank_path, journa
         sheet.冻结 = "A2"
         if sheet.名称 != "核对总览" and len(sheet.表):
             sheet.筛选 = f"A1:{字母(len(sheet.表.columns))}{len(sheet.表) + 1}"
+        if automatic:
+            for i, col in enumerate(sheet.表.columns):
+                widths = {"项目": 27, "结果": 95, "核对结果": 54, "原表位置": 56, "匹配依据": 64,
+                          "核对状态": 22, "所属会计期间": 18, "摘要": 38, "银行备注": 34, "对方": 35}
+                if col in widths:
+                    cp = sheet.列计划取(i)
+                    cp.宽 = widths[col]
+                    cp.基础样式.自动换行 = True
+            if sheet.名称 in {"核对总览", detail_tab, "交易明细"}:
+                for i in range(2, len(sheet.表) + 2):
+                    sheet.行计划取(i).高 = 49
     todo = plan.取表(report_tab)
     if pending:
         todo.表["交易明细"] = [
